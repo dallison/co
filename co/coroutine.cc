@@ -637,24 +637,18 @@ int MakeTimer([[maybe_unused]] const Coroutine *coroutine, uint64_t ns) {
   kevent(kq, &e, 1, NULL, 0, NULL);
   return kq;
 #elif CO_TIMER_MODE == CO_TIMER_TIMERFD
-  // Linux uses a timerfd.
+  // Relative CLOCK_MONOTONIC timerfd. Compute nsec without `%` — DaveCC's
+  // udiv for (delay/1e9) can clobber the dividend before (delay%1e9) runs.
   struct itimerspec new_value;
-  struct timespec now;
   constexpr uint64_t kBillion = 1000000000LL;
-
-  clock_gettime(CLOCK_REALTIME, &now);
-  uint64_t now_sec = static_cast<uint64_t>(now.tv_sec);
-  uint64_t now_nsec = static_cast<uint64_t>(now.tv_nsec);
-
-  uint64_t then_nsec = now_nsec + ns;
-  uint64_t then_sec = now_sec + then_nsec / kBillion;
-
-  new_value.it_value.tv_sec = then_sec;
-  new_value.it_value.tv_nsec = then_nsec % kBillion;
+  uint64_t delay = ns == 0 ? 1 : ns;
+  uint64_t sec = delay / kBillion;
+  new_value.it_value.tv_sec = static_cast<time_t>(sec);
+  new_value.it_value.tv_nsec = static_cast<long>(delay - sec * kBillion);
   new_value.it_interval.tv_sec = 0;
   new_value.it_interval.tv_nsec = 0;
-  int fd = timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC);
-  timerfd_settime(fd, TFD_TIMER_ABSTIME, &new_value, NULL);
+  int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+  timerfd_settime(fd, 0, &new_value, NULL);
   return fd;
 #elif CO_TIMER_MODE == CO_TIMER_POSIX
   // POSIX timer_create with pipe
@@ -766,7 +760,10 @@ int Coroutine::EndOfWait(int timer_fd) const {
 
 int Coroutine::AddTimeout(uint64_t timeout_ns) const {
   int timer_fd = -1;
-  if (timeout_ns > 0) {
+  /* Same floor as Nanosleep: sub-ms timeouts busy-loop under level-triggered
+   * epoll. Treat as "no timeout fd" and let the wait complete via the real
+   * fds / yield path. */
+  if (timeout_ns >= 1000000ull) {
     timer_fd = MakeTimer(this, timeout_ns);
 #if CO_POLL_MODE == CO_POLL_EPOLL
     wait_fds_.push_back(YieldedCoroutine(this, timer_fd, EPOLLIN));
@@ -848,6 +845,13 @@ int Coroutine::WaitOnUserWaitFds(uint64_t timeout_ns) const {
 }
 
 void Coroutine::Nanosleep(uint64_t ns) const {
+  /* Sub-ms sleeps are yields. A 1ns timerfd stays level-triggered ready and
+   * busy-loops the epoll scheduler (seen after Capcom↔FlightDirector Init
+   * when a wait timeout collapses to 0/1ns). */
+  if (ns < 1000000ull) {
+    Yield();
+    return;
+  }
   int timer = MakeTimer(this, ns);
   Wait(timer);
 #if CO_TIMER_MODE == CO_TIMER_POSIX
@@ -1223,14 +1227,19 @@ void CoroutineScheduler::AddEpollFd(YieldedCoroutine *c, uint32_t events) {
               << std::endl;
   }
   auto it = waiting_coroutines_.find(c->fd);
+  struct epoll_event event;
+  memset(&event, 0, sizeof(event));
+  event.events = events;
+  event.data.fd = c->fd;
   if (it == waiting_coroutines_.end()) {
     absl::flat_hash_set<YieldedCoroutine *> s;
     s.insert(c);
-    struct epoll_event event;
-    memset(&event, 0, sizeof(event));
-    event.events = events;
-    event.data.fd = c->fd;
     int e = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, c->fd, &event);
+    if (e == -1 && errno == EEXIST) {
+      /* Kernel still has this fd (close/reuse desync with our fd-number
+       * map, or a prior RemoveEpollFd that skipped DEL). Refresh interest. */
+      e = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c->fd, &event);
+    }
     if (e == -1) {
       std::cerr << epoll_fd_ << " epoll_ctl add 2 failed: " << c->fd << " "
                 << errno << ": " << strerror(errno) << std::endl;
@@ -1240,6 +1249,18 @@ void CoroutineScheduler::AddEpollFd(YieldedCoroutine *c, uint32_t events) {
     waiting_coroutines_.insert(std::make_pair(c->fd, std::move(s)));
   } else {
     it->second.insert(c);
+    /* Map already tracked the fd number, but DaveOS keys epoll by File*.
+     * After close()+accept() reuse the new File* may not be in the kernel
+     * set — force ADD/MOD so the new description is watched. */
+    int e = epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, c->fd, &event);
+    if (e == -1 && (errno == EEXIST || errno == EIO || errno == 0)) {
+      e = epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, c->fd, &event);
+    }
+    if (e == -1) {
+      std::cerr << epoll_fd_ << " epoll_ctl add 2 failed: " << c->fd << " "
+                << errno << ": " << strerror(errno) << std::endl;
+      abort();
+    }
   }
 }
 
@@ -1264,9 +1285,10 @@ void CoroutineScheduler::RemoveEpollFd(YieldedCoroutine *c) {
   struct epoll_event event = {.events = EPOLLIN, .data = {.ptr = nullptr}};
   int e = epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, c->fd, &event);
   if (e == -1) {
-    if (errno == EBADF) {
-      // Ignore removing a file descriptor that doesn't exist.
-    } else {
+    /* EBADF/ENOENT: fd already gone. DaveOS close() also strips epoll
+     * interest, and its libc maps every error to -1 with EIO (or leaves
+     * errno 0), so tolerate those too. */
+    if (errno != EBADF && errno != ENOENT && errno != EIO && errno != 0) {
       std::cerr << epoll_fd_ << " epoll_ctl remove failed: " << c->fd << " "
                 << errno << ": " << strerror(errno) << std::endl;
       abort();
