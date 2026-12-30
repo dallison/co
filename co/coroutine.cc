@@ -1302,6 +1302,25 @@ void CoroutineScheduler::BuildPollFds(PollState *poll_state) {
 }
 #endif
 
+bool CoroutineScheduler::ResumesBefore(const YieldedCoroutine &a,
+                                       const YieldedCoroutine &b) const {
+  // The interrupt fd goes first and the coroutine interrupt fd goes last.
+  // Neither of them has a coroutine.
+  auto rank = [this](const YieldedCoroutine &c) {
+    if (c.fd == interrupt_fd_.poll_fd) {
+      return 0;
+    }
+    return c.fd == co_interrupt_fd_.poll_fd ? 2 : 1;
+  };
+  int a_rank = rank(a);
+  int b_rank = rank(b);
+  if (a_rank != b_rank) {
+    return a_rank < b_rank;
+  }
+  // The others are in order of the time they have been waiting.
+  return a_rank == 1 && a.co->LastTick() < b.co->LastTick();
+}
+
 void CoroutineScheduler::Run() {
   running_ = true;
   // The running flag is set on entry, which would discard a Stop() that
@@ -1388,17 +1407,7 @@ void CoroutineScheduler::Run() {
     // Sort the events by the time they have been waiting.
     std::sort(events.begin(), events.end(),
               [this](const YieldedCoroutine &a, const YieldedCoroutine &b) {
-                if (a.fd == interrupt_fd_.poll_fd ||
-                    b.fd == interrupt_fd_.poll_fd) {
-                  // Interrupt fd always goes first.
-                  return true;
-                }
-                if (a.fd == co_interrupt_fd_.poll_fd ||
-                    b.fd == co_interrupt_fd_.poll_fd) {
-                  // Co interrupt fd always goes last.
-                  return false;
-                }
-                return a.co->LastTick() < b.co->LastTick();
+                return ResumesBefore(a, b);
               });
 
 #else
@@ -1441,17 +1450,7 @@ void CoroutineScheduler::Run() {
     // Sort the events by the time they have been waiting.
     std::sort(events.begin(), events.end(),
               [this](const YieldedCoroutine &a, const YieldedCoroutine &b) {
-                if (a.fd == interrupt_fd_.poll_fd ||
-                    b.fd == interrupt_fd_.poll_fd) {
-                  // Interrupt fd always goes first.
-                  return true;
-                }
-                if (a.fd == co_interrupt_fd_.poll_fd ||
-                    b.fd == co_interrupt_fd_.poll_fd) {
-                  // Co interrupt fd always goes last.
-                  return false;
-                }
-                return a.co->LastTick() < b.co->LastTick();
+                return ResumesBefore(a, b);
               });
 #endif
 

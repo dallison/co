@@ -805,6 +805,10 @@ protected:
 #else
   void BuildPollFds(PollState *poll_state);
 #endif
+  // Whether ready coroutine 'a' is resumed before 'b'.  This is a strict weak
+  // ordering, as std::sort can run off the end of the vector without one.
+  bool ResumesBefore(const YieldedCoroutine &a,
+                     const YieldedCoroutine &b) const;
   uint32_t AllocateId();
   uint64_t TickCount() const { return tick_count_; }
   bool IdExists(uint32_t id) const { return coroutine_ids_.Contains(id); }

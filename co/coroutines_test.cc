@@ -7,6 +7,8 @@
 #include <csignal>
 #include <cstdio>
 #include <fcntl.h>
+#include <memory>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -64,6 +66,46 @@ TEST(CoroutineTest, Loop) {
         }));
   }
   scheduler.Run();
+}
+
+// A forked child that stops its copy of the scheduler triggers the parent's
+// interrupt fd too if they share it, as they do on Linux.  The parent must
+// carry on, however many coroutines are ready at the same time.
+TEST(CoroutineTest, ForkedChildStopsWhileManyAreReady) {
+  constexpr int kNumWaiters = 40;
+  co::CoroutineScheduler scheduler;
+  std::vector<std::unique_ptr<co::Coroutine>> coroutines;
+  int pipes[kNumWaiters][2];
+  int num_resumed = 0;
+  for (auto &p : pipes) {
+    ASSERT_EQ(0, pipe(p));
+    coroutines.push_back(std::make_unique<co::Coroutine>(
+        scheduler, [&num_resumed, fd = p[0]](co::Coroutine *c) {
+          c->Wait(fd, POLLIN);
+          num_resumed++;
+        }));
+  }
+  int child_status = -1;
+  coroutines.push_back(
+      std::make_unique<co::Coroutine>(scheduler, [&](co::Coroutine *c) {
+        c->Millisleep(10); // Let the others start waiting.
+        pid_t pid = fork();
+        if (pid == 0) {
+          scheduler.Stop();
+          _exit(0);
+        }
+        (void)waitpid(pid, &child_status, 0);
+        for (auto &p : pipes) {
+          (void)!write(p[1], "x", 1);
+        }
+      }));
+  scheduler.Run();
+  EXPECT_EQ(0, child_status);
+  EXPECT_EQ(kNumWaiters, num_resumed);
+  for (auto &p : pipes) {
+    close(p[0]);
+    close(p[1]);
+  }
 }
 
 TEST(CoroutineTest, InterruptFdsAreClosedOnDestruction) {
